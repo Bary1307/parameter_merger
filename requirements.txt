@@ -1,0 +1,6 @@
+streamlit>=1.40
+pandas>=2.2
+python-calamine
+xlsxwriter
+openpyxl
+rapidfuzz
