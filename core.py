@@ -73,16 +73,107 @@ def known_units() -> list[str]:
 # --------------------------------------------------------------------------
 # Načítání
 # --------------------------------------------------------------------------
-def load_table(data: bytes, filename: str) -> pd.DataFrame:
-    """Načte xlsx (rychle přes calamine) nebo csv. Vše jako text, bez NaN."""
+_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+
+def _col_index(ref: str) -> int:
+    n = 0
+    for ch in ref:
+        if ch.isalpha():
+            n = n * 26 + (ord(ch.upper()) - 64)
+        else:
+            break
+    return n - 1
+
+
+def load_xlsx_stream(fileobj) -> pd.DataFrame:
+    """Úsporné načtení xlsx: čte XML po částech a drží v paměti jen neprázdné buňky.
+
+    Běžné knihovny (openpyxl, calamine) si celý list rozbalí do paměti, což u exportu
+    s tisíci sloupci znamená stovky MB až GB RAM.
+    """
+    import zipfile
+    from lxml import etree
+
+    with zipfile.ZipFile(fileobj) as z:
+        names = z.namelist()
+        # první list
+        sheet_path = None
+        try:
+            wb = etree.fromstring(z.read("xl/workbook.xml"))
+            rid = wb.find(f"{_NS}sheets")[0].get(
+                "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+            )
+            rels = etree.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            for r in rels.iter(f"{_REL}Relationship"):
+                if r.get("Id") == rid:
+                    t = r.get("Target")
+                    sheet_path = t.lstrip("/") if t.startswith("/") else "xl/" + t
+        except Exception:
+            pass
+        if sheet_path not in names:
+            sheet_path = next(n for n in sorted(names) if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            with z.open("xl/sharedStrings.xml") as f:
+                for _, el in etree.iterparse(f, tag=f"{_NS}si"):
+                    shared.append("".join(t.text or "" for t in el.iter(f"{_NS}t") if t.getparent().tag != f"{_NS}rPh"))
+                    el.clear()
+
+        rows: list[dict[int, str]] = []
+        with z.open(sheet_path) as f:
+            for _, row in etree.iterparse(f, tag=f"{_NS}row"):
+                d: dict[int, str] = {}
+                for c in row.iter(f"{_NS}c"):
+                    t = c.get("t")
+                    if t == "inlineStr":
+                        val = "".join(x.text or "" for x in c.iter(f"{_NS}t"))
+                    else:
+                        v = c.find(f"{_NS}v")
+                        if v is None or v.text is None:
+                            continue
+                        val = shared[int(v.text)] if t == "s" else v.text
+                    if val != "":
+                        d[_col_index(c.get("r"))] = val
+                rows.append(d)
+                row.clear()
+                while row.getprevious() is not None:
+                    del row.getparent()[0]
+
+    if not rows:
+        return pd.DataFrame()
+    header_row = rows[0]
+    ncol = max(header_row) + 1
+    header = [header_row.get(j, f"sloupec_{j + 1}") for j in range(ncol)]
+    body = rows[1:]
+    data = {h: [r.get(j, "") for r in body] for j, h in enumerate(header)}
+    return pd.DataFrame(data)
+
+
+def load_table(data, filename: str) -> pd.DataFrame:
+    """Načte xlsx (úsporně po částech) nebo csv. Vše jako text, bez NaN.
+
+    `data` jsou bajty nebo soubor (např. UploadedFile ze Streamlitu).
+    """
     name = filename.lower()
-    if name.endswith((".xlsx", ".xlsm", ".xls")):
-        df = pd.read_excel(io.BytesIO(data), engine="calamine", dtype=str)
+    if name.endswith((".xlsx", ".xlsm")):
+        src = io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data
+        try:
+            df = load_xlsx_stream(src)
+        except Exception:
+            if hasattr(src, "seek"):
+                src.seek(0)
+            df = pd.read_excel(src, engine="calamine", dtype=str, na_filter=False)
+    elif name.endswith(".xls"):
+        df = pd.read_excel(io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data, engine="calamine", dtype=str, na_filter=False)
     else:
+        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else data.read()
         text = None
         for enc in ("utf-8-sig", "cp1250"):
             try:
-                text = data.decode(enc)
+                text = raw.decode(enc)
                 break
             except UnicodeDecodeError:
                 continue
@@ -90,7 +181,7 @@ def load_table(data: bytes, filename: str) -> pd.DataFrame:
             raise ValueError("CSV se nepodařilo přečíst (zkoušeno UTF-8 a Windows-1250).")
         first = text.split("\n", 1)[0]
         sep = max([";", ",", "\t"], key=first.count)
-        df = pd.read_csv(io.StringIO(text), sep=sep, dtype=str)
+        df = pd.read_csv(io.StringIO(text), sep=sep, dtype=str, keep_default_na=False)
     df = df.fillna("")
     df.columns = [str(c) for c in df.columns]
     return df
@@ -188,7 +279,7 @@ def column_stats(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
                         decimals["comma"] += 1
                     if "." in num_txt:
                         decimals["dot"] += 1
-        main = max(units, key=units.get) if units else ""
+        main = max(units, key=units.get) if units else unit_from_name(c)
         rows.append(
             {
                 "sloupec": c,
@@ -233,6 +324,22 @@ def _unit_like(inner: str) -> bool:
     return len(toks) <= 3 and all(len(t) <= 4 for t in toks)
 
 
+_NOT_TRAILING = {"min", "max", "t", "s", "h", "a"}
+
+
+def unit_from_name(col: str) -> str:
+    """Jednotka z názvu sloupce: „Hmotnost (kg)“, „váha [kg]“, „Hmotnost g“."""
+    name = short(col)
+    for m in reversed(list(_BRACKET.finditer(name))):
+        u = canon_unit(m.group(1).strip())
+        if u:
+            return u
+    toks = [t for t in re.split(r"[\s,;/]+", _BRACKET.sub(" ", name).strip()) if t]
+    if len(toks) >= 2 and toks[-1].lower() not in _NOT_TRAILING:
+        return canon_unit(toks[-1]) or ""
+    return ""
+
+
 def name_key(col: str, synonyms: dict[str, str] | None = None) -> str:
     syn = DEFAULT_SYNONYMS | (synonyms or {})
     name = short(col)
@@ -240,8 +347,36 @@ def name_key(col: str, synonyms: dict[str, str] | None = None) -> str:
     name = name.lower().replace("ø", " prumer ").replace("⌀", " prumer ")
     name = _strip_accents(name)
     toks = [t for t in re.split(r"[^a-z0-9]+", name) if t]
+    if len(toks) >= 2 and toks[-1] not in _NOT_TRAILING and canon_unit(toks[-1]):
+        toks = toks[:-1]  # koncová jednotka („Hmotnost kg“)
     toks = [syn.get(t, t) for t in toks]
     return " ".join(sorted(toks))
+
+
+def similar_keys(a: str, b: str) -> bool:
+    from rapidfuzz import fuzz
+
+    if a == b:
+        return True
+    ta, tb = a.split(), b.split()
+    if not ta or len(ta) != len(tb) or fuzz.ratio(a, b) < 88:
+        return False
+    da = {t for t in ta if any(ch.isdigit() for ch in t)}
+    db = {t for t in tb if any(ch.isdigit() for ch in t)}
+    return da == db and all(fuzz.ratio(x, y) >= 82 for x, y in zip(ta, tb))
+
+
+def match_to_masters(masters: list[str], candidates: list[str], synonyms: dict[str, str] | None = None) -> dict[str, list[str]]:
+    """Ke každému hlavnímu sloupci najde podobné kandidáty (jen návrh)."""
+    mk = {m: name_key(m, synonyms) for m in masters}
+    res: dict[str, list[str]] = {m: [] for m in masters}
+    for c in candidates:
+        kc = name_key(c, synonyms)
+        for m, k in mk.items():
+            if c != m and similar_keys(k, kc):
+                res[m].append(c)
+                break
+    return res
 
 
 def suggest_groups(cols: list[str], synonyms: dict[str, str] | None = None, threshold: int = 88) -> list[list[str]]:

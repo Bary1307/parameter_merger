@@ -96,7 +96,7 @@ if ss.step == STEPS[0]:
     f = st.file_uploader("Shoptet export produktů (xlsx nebo csv)", type=["xlsx", "xlsm", "csv"])
     if f is not None and ss.get("_loaded_file") != f.file_id:
         with st.spinner("Načítám soubor…"):
-            ss.df = core.load_table(f.getvalue(), f.name)
+            ss.df = core.load_table(f, f.name)
         ss.filename = f.name
         ss._loaded_file = f.file_id
         ss.stats = core.column_stats(ss.df, core.param_columns(ss.df))
@@ -131,8 +131,60 @@ elif ss.step == STEPS[1]:
     stt = ss.stats.set_index("sloupec")
     st.header("Skupiny a hodnoty")
 
+    syn = ss.profile.get("synonyms", {})
+    ignored = set(ss.profile.get("ignored_columns", []))
+
+    # --- hlavní parametry (uzamčené)
+    st.subheader("Hlavní parametry 🔒")
+    st.caption("Hlavní parametr je sloupec vhodný pro filtrování (u vás dřív označený žlutě). Ostatní podobné sloupce se slijí do něj. "
+               "Uzamčený hlavní sloupec appka nikdy nepřepíše do jiného a je uložený v profilu pro příští importy.")
+    cm1, cm2 = st.columns([3, 1])
+    free_for_master = [c for c in cols if c not in used_as_target() and c not in used_as_source() and c not in ignored]
+    newm = cm1.selectbox("Přidat hlavní parametr", [""] + free_for_master, key="new_master",
+                         format_func=lambda c: f"{short(c)} ({int(stt.at[c, 'vyplněno'])})" if c else "— vyberte sloupec —")
+    if newm and cm2.button("Přidat jako hlavní", width="stretch"):
+        ss.profile["groups"].append(make_group(newm, [newm]))
+        invalidate()
+        st.rerun()
+    if ss.profile["groups"]:
+        st.write("  ".join(f"🔒 **{short(g['target'])}** ({len(g['sources'])})" for g in ss.profile["groups"]))
+
+    # --- nezařazené sloupce, které se podobají hlavním
+    masters = [g["target"] for g in ss.profile["groups"]]
+    if masters:
+        pool = [c for c in cols if c not in used_as_target() and c not in used_as_source() and c not in ignored]
+        found = core.match_to_masters(masters, pool, syn)
+        rows = [(c, m) for m, cs in found.items() for c in cs]
+        known_new = set(core.diff_columns(ss.profile, cols)["nove"])
+        st.subheader(f"Nezařazené sloupce podobné hlavním ({len(rows)})")
+        if rows:
+            st.caption("Zaškrtnuté se přiřadí k hlavnímu parametru. Co do skupiny nepatří, označte „nesloučit“ a appka si to zapamatuje.")
+            tab = pd.DataFrame({"přiřadit": True, "sloupec": [short(c) for c, _ in rows],
+                                "vyplněno": [int(stt.at[c, "vyplněno"]) for c, _ in rows],
+                                "jednotka": [stt.at[c, "jednotka"] for c, _ in rows],
+                                "hlavní parametr": [short(m) for _, m in rows],
+                                "nový v souboru": [c in known_new for c, _ in rows]})
+            ed = st.data_editor(tab, hide_index=True, width="stretch", key=f"match_{abs(hash(tuple(c for c, _ in rows)))}",
+                                disabled=["sloupec", "vyplněno", "jednotka", "hlavní parametr", "nový v souboru"])
+            b1, b2 = st.columns(2)
+            if b1.button("Přiřadit zaškrtnuté k hlavním parametrům", type="primary"):
+                by_t = {g["target"]: g for g in ss.profile["groups"]}
+                for i, (c, m) in enumerate(rows):
+                    if ed.iloc[i]["přiřadit"]:
+                        by_t[m]["sources"].append({"col": c, "unit": stt.at[c, "jednotka"], "factor": None})
+                invalidate()
+                st.rerun()
+            if b2.button("Nesloučit zaškrtnuté (zapamatovat)"):
+                for i, (c, m) in enumerate(rows):
+                    if ed.iloc[i]["přiřadit"]:
+                        ss.profile.setdefault("ignored_columns", []).append(c)
+                invalidate()
+                st.rerun()
+        else:
+            st.caption("Žádné další podobné sloupce. Ostatní můžete ke skupině přidat ručně v jejím rozbalovacím okně níže.")
+
     # --- návrh
-    with st.expander("Návrh skupin podobných názvů", expanded=not ss.profile["groups"]):
+    with st.expander("Návrh skupin podobných názvů (bez hlavního parametru)", expanded=False):
         syn_txt = st.text_input(
             "Vlastní synonyma (volitelně) – ve tvaru váha=hmotnost, tloušťka=hrubka",
             value=", ".join(f"{k}={v}" for k, v in ss.profile["synonyms"].items()),
@@ -161,7 +213,7 @@ elif ss.step == STEPS[1]:
                 st.rerun()
 
     # --- ruční skupina
-    with st.expander("Přidat skupinu ručně"):
+    with st.expander("Přidat skupinu ručně (hlavní + zdroje najednou)"):
         free = [c for c in cols if c not in used_as_source() and c not in used_as_target()]
         members = st.multiselect("Sloupce, které patří k sobě (číslo v závorce = vyplněno u produktů)", free,
                                  format_func=lambda c: f"{short(c)} ({int(stt.at[c, 'vyplněno'])})", key="manual_members")
@@ -174,12 +226,14 @@ elif ss.step == STEPS[1]:
                 st.rerun()
 
     # --- skupiny
-    st.subheader(f"Skupiny ({len(ss.profile['groups'])})")
+    st.subheader(f"Skupiny a jejich zdroje ({len(ss.profile['groups'])})")
     unit_choices = [""] + core.known_units()
     remove = None
     for gi, g in enumerate(ss.profile["groups"]):
         lock = "🔒 " if g.get("locked", True) else ""
         with st.expander(f"{lock}{short(g['target'])}  ←  {len(g['sources'])} zdrojů", expanded=False):
+            if not g["sources"]:
+                st.caption("Zatím bez zdrojů. Přidejte je níže nebo v sekci „Nezařazené sloupce podobné hlavním“.")
             c1, c2, c3 = st.columns([3, 1, 1])
             c1.markdown(f"**Hlavní sloupec:** {short(g['target'])}  \nvyplněno u {int(stt.at[g['target'], 'vyplněno']) if g['target'] in stt.index else 0} produktů")
             g["locked"] = c2.checkbox("Uzamknout", value=g.get("locked", True), key=f"lock{gi}",
