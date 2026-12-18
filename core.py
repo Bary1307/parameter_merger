@@ -91,21 +91,29 @@ def load_xlsx_stream(fileobj) -> pd.DataFrame:
     """Úsporné načtení xlsx: čte XML po částech a drží v paměti jen neprázdné buňky.
 
     Běžné knihovny (openpyxl, calamine) si celý list rozbalí do paměti, což u exportu
-    s tisíci sloupci znamená stovky MB až GB RAM.
+    s tisíci sloupci znamená stovky MB až GB RAM. Funguje se standardní knihovnou;
+    pokud je k dispozici lxml, je rychlejší.
     """
     import zipfile
-    from lxml import etree
+
+    try:
+        from lxml import etree as ET  # rychlejší
+
+        fast = True
+    except ImportError:
+        import xml.etree.ElementTree as ET
+
+        fast = False
 
     with zipfile.ZipFile(fileobj) as z:
         names = z.namelist()
-        # první list
         sheet_path = None
         try:
-            wb = etree.fromstring(z.read("xl/workbook.xml"))
+            wb = ET.fromstring(z.read("xl/workbook.xml"))
             rid = wb.find(f"{_NS}sheets")[0].get(
                 "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
             )
-            rels = etree.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
             for r in rels.iter(f"{_REL}Relationship"):
                 if r.get("Id") == rid:
                     t = r.get("Target")
@@ -118,15 +126,26 @@ def load_xlsx_stream(fileobj) -> pd.DataFrame:
         shared: list[str] = []
         if "xl/sharedStrings.xml" in names:
             with z.open("xl/sharedStrings.xml") as f:
-                for _, el in etree.iterparse(f, tag=f"{_NS}si"):
-                    shared.append("".join(t.text or "" for t in el.iter(f"{_NS}t") if t.getparent().tag != f"{_NS}rPh"))
-                    el.clear()
+                for _, el in ET.iterparse(f, events=("end",)):
+                    if el.tag == f"{_NS}si":
+                        # přímé <t> a <r>/<t>; text z <rPh> (fonetika) se nebere
+                        parts = [t.text or "" for t in el.findall(f"{_NS}t")]
+                        parts += [t.text or "" for t in el.findall(f"{_NS}r/{_NS}t")]
+                        shared.append("".join(parts))
+                        el.clear()
 
         rows: list[dict[int, str]] = []
+        sheet_data = None
         with z.open(sheet_path) as f:
-            for _, row in etree.iterparse(f, tag=f"{_NS}row"):
+            for ev, el in ET.iterparse(f, events=("start", "end")):
+                if ev == "start":
+                    if el.tag == f"{_NS}sheetData":
+                        sheet_data = el
+                    continue
+                if el.tag != f"{_NS}row":
+                    continue
                 d: dict[int, str] = {}
-                for c in row.iter(f"{_NS}c"):
+                for c in el.findall(f"{_NS}c"):
                     t = c.get("t")
                     if t == "inlineStr":
                         val = "".join(x.text or "" for x in c.iter(f"{_NS}t"))
@@ -138,18 +157,29 @@ def load_xlsx_stream(fileobj) -> pd.DataFrame:
                     if val != "":
                         d[_col_index(c.get("r"))] = val
                 rows.append(d)
-                row.clear()
-                while row.getprevious() is not None:
-                    del row.getparent()[0]
+                el.clear()
+                if sheet_data is not None:
+                    if fast:
+                        while el.getprevious() is not None:
+                            del sheet_data[0]
+                    else:
+                        sheet_data.clear()
 
     if not rows:
         return pd.DataFrame()
+    import numpy as np
+
     header_row = rows[0]
-    ncol = max(header_row) + 1
+    ncol = max(max(r) for r in rows if r) + 1
     header = [header_row.get(j, f"sloupec_{j + 1}") for j in range(ncol)]
     body = rows[1:]
-    data = {h: [r.get(j, "") for r in body] for j, h in enumerate(header)}
-    return pd.DataFrame(data)
+    del rows
+    arr = np.full((len(body), ncol), "", dtype=object)  # jeden blok, prázdné buňky sdílejí jeden objekt
+    for i, r in enumerate(body):
+        for j, v in r.items():
+            arr[i, j] = v
+    del body
+    return pd.DataFrame(arr, columns=header, copy=False)
 
 
 def load_table(data, filename: str) -> pd.DataFrame:
@@ -162,7 +192,10 @@ def load_table(data, filename: str) -> pd.DataFrame:
         src = io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data
         try:
             df = load_xlsx_stream(src)
-        except Exception:
+        except Exception as e:
+            size = getattr(src, "size", None) or (len(src.getbuffer()) if hasattr(src, "getbuffer") else 0)
+            if size > 30_000_000:
+                raise ValueError(f"Soubor se nepodařilo načíst úsporným způsobem ({type(e).__name__}: {e}).") from e
             if hasattr(src, "seek"):
                 src.seek(0)
             df = pd.read_excel(src, engine="calamine", dtype=str, na_filter=False)
@@ -559,7 +592,7 @@ def apply_profile(df: pd.DataFrame, profile: dict) -> tuple[pd.DataFrame, Report
     if errs:
         raise ValueError("; ".join(errs))
     rep = Report()
-    out = df.copy()
+    out = df.copy(deep=False)  # sloupce, které měníme, si kopírujeme zvlášť
     code = out["code"] if "code" in out.columns else pd.Series(range(len(out)), index=out.index)
     dec_default = profile["decimal"].get("default", "keep")
     dec_cols = profile["decimal"].get("columns", {})
@@ -570,6 +603,7 @@ def apply_profile(df: pd.DataFrame, profile: dict) -> tuple[pd.DataFrame, Report
         tgt = g["target"]
         if tgt not in out.columns:
             continue
+        out[tgt] = out[tgt].copy()
         tgt_unit = g.get("target_unit", "")
         dec = dec_cols.get(tgt, dec_default)
         dec_out = dec if dec != "keep" else "comma"
@@ -611,18 +645,24 @@ def apply_profile(df: pd.DataFrame, profile: dict) -> tuple[pd.DataFrame, Report
         if mode == "keep":
             continue
         before = out[c]
-        after = before.map(lambda x: fix_decimal(x, mode))
-        diff = before != after
-        if diff.any():
-            rep.decimal_changes += int(diff.sum())
-            out[c] = after
-            changed |= diff
+        nz = before.index[before != ""]
+        if len(nz) == 0:
+            continue
+        fixed = before.loc[nz].map(lambda x: fix_decimal(x, mode))
+        diff_idx = nz[(fixed != before.loc[nz]).to_numpy()]
+        if len(diff_idx):
+            col = before.copy()
+            col.loc[diff_idx] = fixed.loc[diff_idx]
+            out[c] = col
+            rep.decimal_changes += len(diff_idx)
+            changed.loc[diff_idx] = True
 
     # nbsp → mezera (Shoptet filtr pak seskupí „2,8 kg“ a „2,8 kg“ dohromady)
     for c in param_columns(out):
-        if out[c].str.contains(NBSP, regex=False).any():
+        has = out[c].str.contains(NBSP, regex=False)
+        if has.any():
             fixed = out[c].str.replace(NBSP, " ", regex=False)
-            changed |= fixed != out[c]
+            changed |= has
             out[c] = fixed
 
     rep.changed_rows = int(changed.sum())

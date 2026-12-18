@@ -1,6 +1,7 @@
 streamlit>=1.40
 pandas>=2.2
+lxml
 python-calamine
 xlsxwriter
-openpyxl
 rapidfuzz
+numpy
